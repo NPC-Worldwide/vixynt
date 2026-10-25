@@ -176,6 +176,7 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  if (process.platform === 'linux') app.setName('Vixynt');
   protocol.registerFileProtocol('media', (request, callback) => {
     const url = request.url.replace('media://', '');
     try { callback(decodeURIComponent(url)); } catch (err) { console.error(err); }

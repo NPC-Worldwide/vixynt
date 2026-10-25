@@ -44,6 +44,7 @@
     "files": [
       "dist-electron/**/*",
       "dist/**/*",
+      "vixynt.png",
       "package.json"
     ],
     "extraResources": [
