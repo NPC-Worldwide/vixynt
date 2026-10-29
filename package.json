@@ -1,6 +1,6 @@
 {
   "name": "vixynt",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Vixynt - An image and diffusion studio",
   "author": "Chris Agostino <info@npcworldwi.de>",
   "license": "MIT",
@@ -44,13 +44,14 @@
     "files": [
       "dist-electron/**/*",
       "dist/**/*",
+      "build/icons/**/*",
       "vixynt.png",
       "package.json"
     ],
     "extraResources": [
       {
-        "from": "resources",
-        "to": "resources",
+        "from": "resources/helpers",
+        "to": "resources/helpers",
         "filter": "**/*"
       }
     ],
@@ -71,7 +72,7 @@
       "target": "nsis"
     },
     "linux": {
-      "icon": "vixynt.png",
+      "icon": "build/icons",
       "target": [
         "deb",
         "AppImage"

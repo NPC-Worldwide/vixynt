@@ -228,6 +228,9 @@ const ImageGenerator: React.FC<ImageGeneratorProps> = ({
               onChange={(e) => setSelectedModel(e.target.value)}
               className="w-full theme-input text-sm"
             >
+              {filteredAvailableModels.length === 0 && (
+                <option value="">{availableModels.length === 0 ? 'No models - backend unavailable' : 'No models for this provider'}</option>
+              )}
               {filteredAvailableModels.map((model: any) => (
                 <option key={model.value} value={model.value}>
                   {model.display_name}

@@ -23,6 +23,11 @@ export interface IElectronAPI {
   fineTuneDiffusers: (params: any) => Promise<any>;
   getFineTuneStatus: (jobId: string) => Promise<any>;
   getAvailableImageModels: (currentPath: string) => Promise<any>;
+  backendStatus: () => Promise<any>;
+  backendStart: () => Promise<any>;
+  backendStop: () => Promise<any>;
+  backendLog: () => Promise<string[]>;
+  onBackendStatusChange: (cb: (state: any) => void) => () => void;
   checkForUpdates: () => Promise<any>;
   getAppVersion: () => Promise<string>;
   downloadAndInstallUpdate: (opts: { releaseUrl: string }) => Promise<any>;
@@ -70,6 +75,15 @@ contextBridge.exposeInMainWorld('api', {
   fineTuneDiffusers: (params: any) => ipcRenderer.invoke('finetune-diffusers', params),
   getFineTuneStatus: (jobId: string) => ipcRenderer.invoke('get-finetune-status', jobId),
   getAvailableImageModels: (currentPath: string) => ipcRenderer.invoke('getAvailableImageModels', currentPath),
+  backendStatus: () => ipcRenderer.invoke('backend-status'),
+  backendStart: () => ipcRenderer.invoke('backend-start'),
+  backendStop: () => ipcRenderer.invoke('backend-stop'),
+  backendLog: () => ipcRenderer.invoke('backend-log'),
+  onBackendStatusChange: (cb: (state: any) => void) => {
+    const listener = (_e: IpcRendererEvent, state: any) => cb(state);
+    ipcRenderer.on('backend-status-changed', listener);
+    return () => ipcRenderer.removeListener('backend-status-changed', listener);
+  },
   checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   downloadAndInstallUpdate: (opts: any) => ipcRenderer.invoke('download-and-install-update', opts),
