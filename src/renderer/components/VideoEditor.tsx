@@ -864,7 +864,7 @@ const executeGenerativeFill = async (sel, prompt, opts?: { model?: string; provi
         // Prefer the explicit model/provider the user picked in the fill UI;
         // fall back to the currently-selected generation model, then to a
         // sane cloud default.
-        const model = opts?.model || selectedModel || 'gemini-2.5-flash-image';
+        const model = opts?.model || selectedModel || 'gemini-3.1-flash-image';
         const provider = opts?.provider || selectedProvider || 'gemini';
         console.log('Using model:', model, 'provider:', provider);
 

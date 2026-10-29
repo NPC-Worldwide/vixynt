@@ -47,6 +47,35 @@ const PhotoViewer = ({ currentPath }: { currentPath: string }) => {
     const [selectedModel, setSelectedModel] = useState('');
     const [selectedProvider, setSelectedProvider] = useState('');
     const [availableModels, setAvailableModels] = useState([]);
+    const [backendError, setBackendError] = useState<string | null>(null);
+    const [backendState, setBackendState] = useState<any>(null);
+
+    // Mirror backend lifecycle state into the UI so a dead backend is always
+    // visible with an actionable message rather than a silent empty dropdown.
+    React.useEffect(() => {
+      const api = (window as any).api;
+      let cancelled = false;
+
+      const sync = async () => {
+        try {
+          const st = await api?.backendStatus?.();
+          if (!cancelled) setBackendState(st);
+        } catch (e) {
+          console.error('[vixynt] backendStatus failed:', e);
+        }
+      };
+      sync();
+
+      const unsubscribe = api?.onBackendStatusChange?.((st: any) => {
+        if (cancelled) return;
+        console.log('[vixynt] backend status changed:', st);
+        setBackendState(st);
+        if (st?.status === 'failed' && st?.error) setBackendError(st.error);
+        if (st?.status === 'ready') setBackendError(null);
+      });
+
+      return () => { cancelled = true; unsubscribe?.(); };
+    }, []);
 
     const [selectedImage, setSelectedImage] = useState(null);
     const [selectedImageGroup, setSelectedImageGroup] = useState(new Set());
@@ -588,7 +617,20 @@ const renderFineTuneModal = () => {
 
             if (aiEnabled) {
               try {
+                console.log('[vixynt] loading image models for', currentPath);
                 const imageModelsResponse = await window.api.getAvailableImageModels(currentPath || '~');
+                console.log('[vixynt] image models response:', imageModelsResponse);
+
+                // Surface backend failures instead of leaving an empty
+                // dropdown with no explanation (the previous behaviour).
+                if (imageModelsResponse?.error) {
+                  console.error('[vixynt] image models error:', imageModelsResponse.error);
+                  setBackendError(imageModelsResponse.error);
+                  setAvailableModels([]);
+                } else {
+                  setBackendError(null);
+                }
+
                 if (imageModelsResponse?.models && imageModelsResponse.models.length > 0) {
                   setAvailableModels(imageModelsResponse.models);
 
@@ -611,8 +653,9 @@ const renderFineTuneModal = () => {
                     setSelectedProvider(imageModelsResponse.models[0].provider);
                   }
                 }
-              } catch (error) {
-                console.error('Error loading image models:', error);
+              } catch (error: any) {
+                console.error('[vixynt] Error loading image models:', error);
+                setBackendError(String(error?.message || error));
                 if (aiEnabled) setSelectedProvider('diffusers');
               }
             }
@@ -1267,6 +1310,34 @@ useEffect(() => {
 
 return (
   <div ref={rootRef} className="flex-1 flex flex-col h-full overflow-hidden min-w-0">
+    {backendError && (
+      <div className="flex-shrink-0 px-3 py-2 bg-red-950/80 border-b border-red-700 text-red-100 text-xs z-40 flex items-start gap-2">
+        <span className="font-semibold flex-shrink-0">Backend error:</span>
+        <span className="flex-1 break-words font-mono">{backendError}</span>
+        <button
+          onClick={async () => {
+            setBackendError('Starting backend…');
+            const st = await (window as any).api?.backendStart?.();
+            setBackendState(st);
+            if (st?.status === 'ready') {
+              setBackendError(null);
+              loadAllData();
+            } else {
+              setBackendError(st?.error || 'Backend failed to start.');
+            }
+          }}
+          className="flex-shrink-0 px-2 py-0.5 rounded bg-red-700 hover:bg-red-600 text-white"
+        >
+          Start backend
+        </button>
+        <button
+          onClick={() => setBackendError(null)}
+          className="flex-shrink-0 px-2 py-0.5 rounded bg-red-800/60 hover:bg-red-700 text-red-100"
+        >
+          Dismiss
+        </button>
+      </div>
+    )}
     <div className="flex-shrink-0 px-2 py-1.5 border-b theme-border theme-bg-secondary z-30">
       <div className="relative group inline-block">
         <button className="flex items-center gap-2 px-3 py-1.5 w-40 theme-bg-primary theme-hover rounded-lg border theme-border text-sm">

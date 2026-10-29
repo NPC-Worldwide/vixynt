@@ -124,7 +124,7 @@ const executeWorkflow = useCallback(async () => {
                             genModel = cloud.value || cloud.name || cloud.display_name;
                             genProvider = cloud.provider;
                         } else {
-                            genModel = 'gemini-2.5-flash-image';
+                            genModel = 'gemini-3.1-flash-image';
                             genProvider = 'gemini';
                         }
                     }
@@ -539,7 +539,7 @@ const executeWorkflow = useCallback(async () => {
                                     );
                                 })()}
                                 {node.type === 'fill' && (() => {
-                                    const effectiveModel = node.params.model || 'gemini-2.5-flash-image';
+                                    const effectiveModel = node.params.model || 'gemini-3.1-flash-image';
                                     const effectiveProvider = node.params.provider || 'gemini';
                                     return (
                                         <>
@@ -740,7 +740,7 @@ const executeWorkflow = useCallback(async () => {
                                     <div>
                                         <label className="text-xs text-gray-400">Model</label>
                                         <select
-                                            value={node.params.model || 'gemini-2.5-flash-image'}
+                                            value={node.params.model || 'gemini-3.1-flash-image'}
                                             onChange={(e) => {
                                                 const v = e.target.value;
                                                 const found = availableModels.find((m: any) => m.value === v);

@@ -13,115 +13,207 @@ const ICON_PATH = path.join(__dirname, '..', 'vixynt.png');
 const BACKEND_PORT = IS_DEV ? '7140' : '5140';
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Backend supervisor
+//
+// Vixynt talks to an npcpy Flask backend over HTTP for all image/video work.
+// Historically nothing started that backend, so a dead port produced a silent
+// failure: the model list came back empty and generation returned an opaque
+// "fetch failed". This supervises the process and keeps the state observable.
+// ─────────────────────────────────────────────────────────────────────────────
+
+type BackendState = {
+  status: 'stopped' | 'starting' | 'ready' | 'failed';
+  pid: number | null;
+  port: string;
+  error: string | null;
+  lastChecked: number;
+};
+
+const backendState: BackendState = {
+  status: 'stopped',
+  pid: null,
+  port: BACKEND_PORT,
+  error: null,
+  lastChecked: 0,
+};
+
+let backendProc: any = null;
+let backendLog: string[] = [];
+
+function logBackend(msg: string) {
+  const line = `[backend] ${msg}`;
+  console.log(line);
+  backendLog.push(line);
+  if (backendLog.length > 200) backendLog.shift();
+}
+
+function appendBackendLog(chunk: any) {
+  const text = chunk.toString();
+  for (const line of text.split('\n')) {
+    if (line.trim()) logBackend(line.trimEnd());
+  }
+}
+
+// The interpreter used to launch the backend. Override with VIXYNT_PYTHON;
+// otherwise use `python3` off PATH (pyenv/conda/venv are all resolved by the
+// shell that launched electron).
+function resolveBackendPython(): string {
+  return process.env.VIXYNT_PYTHON || 'python3';
+}
+
+// Return the pids listening on `port` (Linux/macOS via lsof, then ss fallback).
+function pidsOnPort(port: string): number[] {
+  const pids = new Set<number>();
+  try {
+    const out = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, { encoding: 'utf8' });
+    for (const line of out.split('\n')) {
+      const n = parseInt(line.trim(), 10);
+      if (Number.isFinite(n)) pids.add(n);
+    }
+  } catch {}
+  if (pids.size === 0) {
+    try {
+      const out = execSync(`ss -ltnp 2>/dev/null | grep ':${port} '`, { encoding: 'utf8' });
+      for (const m of out.matchAll(/pid=(\d+)/g)) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n)) pids.add(n);
+      }
+    } catch {}
+  }
+  return [...pids];
+}
+
+async function probeBackend(timeoutMs = 1500): Promise<{ ok: boolean; detail: string }> {
+  try {
+    const res = await fetch(`${BACKEND_URL}/api/image_models?currentPath=${encodeURIComponent(process.cwd())}`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { ok: false, detail: `HTTP ${res.status}` };
+    const data: any = await res.json().catch(() => ({}));
+    const n = Array.isArray(data?.models) ? data.models.length : 0;
+    return { ok: true, detail: `reachable, ${n} model(s)` };
+  } catch (e: any) {
+    const cause = e?.cause?.code || e?.code || e?.name || 'unknown';
+    return { ok: false, detail: `${cause} on ${BACKEND_URL}` };
+  }
+}
+
+async function startBackend(): Promise<BackendState> {
+  if (backendState.status === 'starting') {
+    logBackend('start already in progress, waiting');
+    return backendState;
+  }
+
+  backendState.status = 'starting';
+  backendState.error = null;
+  logBackend(`starting on port ${BACKEND_PORT}`);
+
+  // If something is already listening (e.g. a backend the user started by
+  // hand in another terminal), adopt it instead of spawning a second one.
+  const existing = await probeBackend();
+  if (existing.ok) {
+    backendState.status = 'ready';
+    backendState.error = null;
+    logBackend(`adopted existing backend (${existing.detail})`);
+    return backendState;
+  }
+  logBackend(`no backend yet (${existing.detail}), spawning`);
+
+  const python = resolveBackendPython();
+  if (!python) {
+    backendState.status = 'failed';
+    backendState.error = 'No python interpreter found that can run npcpy. Install npcpy or set a venv.';
+    logBackend(`FAILED: ${backendState.error}`);
+    return backendState;
+  }
+  logBackend(`using python: ${python}`);
+
+  // Prefer `-m npcpy.serve` so the installed package (which may be editable)
+  // is resolved by the interpreter rather than by relative path.
+  const args = ['-m', 'npcpy.serve', '--port', BACKEND_PORT, '--dir', process.cwd()];
+
+  try {
+    backendProc = spawn(python, args, {
+      cwd: process.cwd(),
+      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (e: any) {
+    backendState.status = 'failed';
+    backendState.error = `spawn failed: ${e.message}`;
+    logBackend(`FAILED: ${backendState.error}`);
+    return backendState;
+  }
+
+  backendState.pid = backendProc.pid ?? null;
+  logBackend(`spawned pid ${backendState.pid}: ${python} ${args.join(' ')}`);
+
+  backendProc.stdout?.on('data', appendBackendLog);
+  backendProc.stderr?.on('data', appendBackendLog);
+
+  backendProc.on('error', (err: Error) => {
+    backendState.status = 'failed';
+    backendState.error = `process error: ${err.message}`;
+    logBackend(`FAILED: ${backendState.error}`);
+  });
+
+  backendProc.on('exit', (code: number | null, signal: string | null) => {
+    logBackend(`exited code=${code} signal=${signal}`);
+    backendProc = null;
+    backendState.pid = null;
+    if (backendState.status !== 'stopped') {
+      // Only treat as failure if we had not yet become ready; otherwise it is
+      // a normal shutdown.
+      if (backendState.status !== 'ready') {
+        backendState.status = 'failed';
+        backendState.error = backendLog.slice(-6).join(' | ') || `backend exited (code ${code})`;
+      } else {
+        backendState.status = 'stopped';
+      }
+    }
+  });
+
+  // Poll for readiness. Flask takes a few seconds to import npcpy + litellm.
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 1000));
+    if ((backendState.status as BackendState['status']) === 'failed') return backendState;
+    const probe = await probeBackend();
+    if (probe.ok) {
+      backendState.status = 'ready';
+      backendState.lastChecked = Date.now();
+      logBackend(`READY (${probe.detail})`);
+      return backendState;
+    }
+  }
+
+  backendState.status = 'failed';
+  backendState.error =
+    `Backend did not become ready within 60s. Last log lines: ` +
+    (backendLog.slice(-8).join(' | ') || '(no output)');
+  logBackend(`FAILED: ${backendState.error}`);
+  return backendState;
+}
+
+function stopBackend() {
+  if (backendProc) {
+    logBackend(`stopping pid ${backendProc.pid}`);
+    try { backendProc.kill('SIGTERM'); } catch {}
+    backendProc = null;
+  }
+  backendState.status = 'stopped';
+  backendState.pid = null;
+}
+
+if (process.platform === 'linux') {
+  app.setName('Vixynt');
+}
+
 protocol.registerSchemesAsPrivileged([{
   scheme: 'media',
   privileges: { standard: true, supportFetchAPI: true, stream: true, secure: true, corsEnabled: true }
 }]);
-
-let backendProcess: ReturnType<typeof spawn> | null = null;
-
-function killBackendProcess() {
-  if (!backendProcess) return;
-  console.log('[Main] Killing backend process');
-  if (process.platform === 'win32') {
-    try { if (backendProcess.pid) require('child_process').execSync(`taskkill /F /T /PID ${backendProcess.pid}`, { stdio: 'ignore' }); } catch {}
-  } else {
-    try { if (backendProcess.pid) process.kill(-backendProcess.pid, 'SIGTERM'); } catch {}
-  }
-  backendProcess = null;
-}
-
-function spawnBackendProcess(pythonPath: string, args: string[], env: Record<string, string>) {
-  console.log(`[Main] Spawning backend: ${pythonPath} ${args.join(' ')}`);
-  const proc = spawn(pythonPath, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-    detached: process.platform !== 'win32',
-    env,
-  });
-  proc.stdout.on('data', (d) => console.log('[Backend stdout]', d.toString().trim()));
-  proc.stderr.on('data', (d) => console.error('[Backend stderr]', d.toString().trim()));
-  proc.on('error', (err) => console.error('[Backend error]', err.message));
-  proc.on('close', (code) => console.log(`[Backend] exited with code ${code}`));
-  return proc;
-}
-
-async function waitForServer(maxAttempts = 60, delay = 1000) {
-  for (let i = 1; i <= maxAttempts; i++) {
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2000);
-      const res = await fetch(`${BACKEND_URL}/api/health`, { signal: controller.signal });
-      clearTimeout(timeout);
-      if (res.ok) { console.log(`[Main] Backend ready (attempt ${i})`); return true; }
-    } catch {}
-    await new Promise(r => setTimeout(r, delay));
-  }
-  console.error('[Main] Backend failed to start');
-  return false;
-}
-
-function getBackendPythonPath(): string | null {
-  const rc = path.join(os.homedir(), '.npcshrc');
-  try {
-    if (fs.existsSync(rc)) {
-      const content = fs.readFileSync(rc, 'utf8');
-      const m = content.match(/BACKEND_PYTHON_PATH=["']?([^"'\n]+)["']?/);
-      if (m?.[1]?.trim()) {
-        const p = m[1].trim().replace(/^~/, os.homedir());
-        if (fs.existsSync(p)) return p;
-      }
-    }
-  } catch {}
-  return getPythonPath();
-}
-
-function getBackendScriptPath(): string | null {
-  const candidates = [
-    path.join(process.resourcesPath || '', 'resources', 'vixynt_serve.py'),
-    path.join(process.resourcesPath || '', 'vixynt_serve.py'),
-    path.resolve(__dirname, '..', 'resources', 'vixynt_serve.py'),
-  ];
-  return candidates.find(p => { try { return fs.existsSync(p); } catch { return false; } }) || null;
-}
-
-async function startBackend() {
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2000);
-    const res = await fetch(`${BACKEND_URL}/api/health`, { signal: controller.signal });
-    clearTimeout(timeout);
-    if (res.ok) { console.log('[Main] Backend already running'); return true; }
-  } catch {}
-
-  const python = getBackendPythonPath();
-  if (!python) {
-    console.error('[Main] No Python found for backend');
-    return false;
-  }
-
-  const scriptPath = getBackendScriptPath();
-  if (!scriptPath) {
-    console.error('[Main] Backend script vixynt_serve.py not available');
-    return false;
-  }
-
-  const backendEnv = {
-    ...process.env,
-    VIXYNT_PORT: BACKEND_PORT,
-    FRONTEND_PORT: IS_DEV ? '7340' : '6340',
-    FLASK_DEBUG: IS_DEV ? '1' : '0',
-    PYTHONUNBUFFERED: '1',
-    PYTHONIOENCODING: 'utf-8',
-    HOME: os.homedir(),
-    NPCSH_BASE: path.join(os.homedir(), '.npcsh'),
-  };
-
-  backendProcess = spawnBackendProcess(python, [scriptPath], backendEnv);
-  return await waitForServer();
-}
-
-app.on('before-quit', () => killBackendProcess());
 
 // Window control IPC handlers
 let mainWindow: BrowserWindow | null = null;
@@ -176,16 +268,22 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
-  if (process.platform === 'linux') app.setName('Vixynt');
   protocol.registerFileProtocol('media', (request, callback) => {
     const url = request.url.replace('media://', '');
     try { callback(decodeURIComponent(url)); } catch (err) { console.error(err); }
   });
-  await startBackend();
   createWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+
+  // Bring the backend up alongside the window so the model list and
+  // generation work without the user starting a server by hand.
+  startBackend().then((state) => {
+    mainWindow?.webContents.send('backend-status-changed', state);
+  });
 });
+
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', () => stopBackend());
 
 function expandHomeDir(filePath: string): string {
   if (filePath.startsWith('~')) {
@@ -196,9 +294,12 @@ function expandHomeDir(filePath: string): string {
 
 function resolveHelperScript(scriptName: string): string | null {
   const candidates = [
+    path.join(process.resourcesPath || '', 'resources', 'helpers', scriptName),
     path.join(process.resourcesPath || '', 'resources', scriptName),
     path.join(process.resourcesPath || '', scriptName),
+    path.resolve(__dirname, '..', '..', 'resources', 'helpers', scriptName),
     path.resolve(__dirname, '..', '..', 'resources', scriptName),
+    path.join(app.getAppPath(), 'resources', 'helpers', scriptName),
     path.join(app.getAppPath(), 'resources', scriptName),
   ];
   return candidates.find(p => { try { return fs.existsSync(p); } catch { return false; } }) || null;
@@ -330,21 +431,50 @@ ipcMain.handle('open-in-native-explorer', async (_, filePath: string) => {
 });
 
 ipcMain.handle('getAvailableImageModels', async (_, currentPath) => {
-  if (!currentPath) return { models: [], error: 'Current path is required to fetch image models.' };
+  if (!currentPath) return { models: [], error: 'Current path is required to fetch image models.', backend: backendState };
+  const url = `${BACKEND_URL}/api/image_models?currentPath=${encodeURIComponent(currentPath)}`;
   try {
-    const url = `${BACKEND_URL}/api/image_models?currentPath=${encodeURIComponent(currentPath)}`;
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`HTTP error ${response.status}: ${errorText}`);
+      const msg = `Backend returned HTTP ${response.status}: ${errorText.slice(0, 300)}`;
+      logBackend(`image_models failed: ${msg}`);
+      return { models: [], error: msg, backend: backendState };
     }
     const data = await response.json();
     if (!Array.isArray(data.models)) data.models = [];
-    return data;
-  } catch (err) {
-    return { models: [], error: (err as Error).message || 'Failed to fetch image models from backend' };
+    logBackend(`image_models ok: ${data.models.length} model(s)`);
+    backendState.status = 'ready';
+    backendState.lastChecked = Date.now();
+    return { ...data, backend: backendState };
+  } catch (err: any) {
+    // Distinguish "backend down" from "backend returned junk" so the UI can
+    // say something actionable rather than a bare "fetch failed".
+    const cause = err?.cause?.code || err?.code || err?.name || 'unknown';
+    const msg = cause === 'ECONNREFUSED' || err?.name === 'TimeoutError'
+      ? `Backend is not running on ${BACKEND_URL} (${cause}). Click "Start backend".`
+      : `Failed to fetch image models from backend: ${err?.message || cause}`;
+    logBackend(`image_models failed: ${msg}`);
+    backendState.status = 'failed';
+    backendState.error = msg;
+    return { models: [], error: msg, backend: backendState };
   }
 });
+
+// Backend lifecycle IPC
+ipcMain.handle('backend-status', async () => {
+  const probe = await probeBackend();
+  if (!probe.ok && backendState.status === 'ready') {
+    backendState.status = 'failed';
+    backendState.error = probe.detail;
+  }
+  backendState.lastChecked = Date.now();
+  return { ...backendState, log: backendLog.slice(-40) };
+});
+
+ipcMain.handle('backend-start', async () => startBackend());
+ipcMain.handle('backend-stop', async () => { stopBackend(); return { ...backendState }; });
+ipcMain.handle('backend-log', async () => backendLog.slice(-80));
 
 // Image generation IPC — proxy to the shared backend exactly like incognide does
 ipcMain.handle('generate_images', async (_, { prompt, n, model, provider, attachments, baseFilename, currentPath, workspacePath, width, height, customModelPath }) => {
@@ -356,22 +486,46 @@ ipcMain.handle('generate_images', async (_, { prompt, n, model, provider, attach
   const needsLocalVenv = provider === 'diffusers' || !!customModelPath;
 
   if (!needsLocalVenv) {
+    logBackend(`generate_images -> provider=${provider} model=${model} n=${n}`);
+    const started = Date.now();
     try {
       const response = await fetch(`${BACKEND_URL}/api/generate_images`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, n, model, provider, attachments, baseFilename, currentPath, width, height }),
+        signal: AbortSignal.timeout(300_000),
       });
+      const elapsed = ((Date.now() - started) / 1000).toFixed(1);
       if (!response.ok) {
-        const errorBody = await response.json().catch(() => ({}));
-        return { error: errorBody.error || `HTTP error! status: ${response.status}` };
+        const raw = await response.text();
+        let detail = raw.slice(0, 400);
+        try {
+          const parsed = JSON.parse(raw);
+          detail = parsed.error || parsed.message || detail;
+        } catch {}
+        logBackend(`generate_images failed HTTP ${response.status} after ${elapsed}s: ${detail}`);
+        return { error: `Backend HTTP ${response.status}: ${detail}` };
       }
-      const data = await response.json();
-      if (data.error) return { error: data.error };
+      const data: any = await response.json();
+      if (data.error) {
+        logBackend(`generate_images returned error after ${elapsed}s: ${data.error}`);
+        return { error: data.error };
+      }
+      logBackend(`generate_images ok in ${elapsed}s: ${(data.filenames || []).length} file(s)`);
       return { images: data.images, filenames: data.filenames, generation_id: data.generation_id };
     } catch (error: any) {
-      console.error('Error generating images via backend:', error);
-      return { error: error.message || 'Image generation failed — is the backend running?' };
+      const elapsed = ((Date.now() - started) / 1000).toFixed(1);
+      const cause = error?.cause?.code || error?.code || error?.name || 'unknown';
+      let msg: string;
+      if (cause === 'ECONNREFUSED') {
+        msg = `Backend is not running on ${BACKEND_URL}. Start it from the status bar or run: npcpy.serve --port ${BACKEND_PORT}`;
+      } else if (error?.name === 'TimeoutError') {
+        msg = `Generation timed out after ${elapsed}s (model=${model}). The backend is up but did not finish.`;
+      } else {
+        msg = `Generation failed after ${elapsed}s: ${error?.message || cause}`;
+      }
+      logBackend(`generate_images FAILED: ${msg}`);
+      return { error: msg };
     }
   }
 
