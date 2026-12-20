@@ -36,7 +36,7 @@
     "vite": "^6.2.1"
   },
   "build": {
-    "appId": "com.npcworldwide.vixynt",
+    "appId": "com.enpisi.vixynt",
     "productName": "Vixynt",
     "directories": {
       "output": "release"
