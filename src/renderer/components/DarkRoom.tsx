@@ -284,7 +284,7 @@ const DarkRoom: React.FC<DarkRoomProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="flex-1 flex flex-col overflow-hidden">
+    <div ref={containerRef} className="flex-1 flex flex-col min-h-0 overflow-hidden">
       <div className="flex items-center gap-2 px-3 py-1.5 border-b theme-border theme-bg-secondary text-xs">
         <button
           onClick={() => handleExport('png')}
@@ -327,9 +327,9 @@ const DarkRoom: React.FC<DarkRoomProps> = ({
           Save (in editor) = project file · Export = flattened image
         </span>
       </div>
-      <div className="flex-1 relative overflow-hidden theme-bg-primary">
+      <div className="flex-1 min-h-0 relative overflow-hidden theme-bg-primary">
         {selectedImage ? (
-          <div ref={editorWrapperRef} className="absolute inset-0 w-full h-full [&_>*>]:w-full [&_>*>]:h-full [&_>*>]:max-w-none">
+          <div ref={editorWrapperRef} className="absolute inset-0 w-full h-full">
             <ImageEditor
               imageSrc={selectedImage}
               onGenerativeFill={aiEnabled ? handleGenerativeFill : undefined}

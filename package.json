@@ -1,6 +1,6 @@
 {
   "name": "vixynt",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Vixynt - An image and diffusion studio",
   "author": "Chris Agostino <info@npcworldwi.de>",
   "license": "MIT",
@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "lucide-react": "^0.471.1",
-    "npcts": "^0.1.25",
+    "npcts": "file:vendor/npcts-0.1.29.tgz",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
