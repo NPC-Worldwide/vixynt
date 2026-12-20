@@ -55,55 +55,59 @@ function appendBackendLog(chunk: any) {
   }
 }
 
-// The interpreter used to launch the backend. Override with VIXYNT_PYTHON;
-// otherwise use `python3` off PATH (pyenv/conda/venv are all resolved by the
-// shell that launched electron).
-function resolveBackendPython(): string {
-  return process.env.VIXYNT_PYTHON || 'python3';
+function configuredBackendPython(): string | null {
+  const rc = path.join(os.homedir(), '.npcshrc');
+  try {
+    const content = fs.readFileSync(rc, 'utf8');
+    const m = content.match(/^\s*(?:export\s+)?BACKEND_PYTHON_PATH=(.*?)\s*$/m);
+    if (!m) return null;
+    const value = m[1].trim().replace(/^(["'])(.*)\1$/, '$2');
+    const pythonPath = value.replace(/^~(?=\/|$)/, os.homedir());
+    return fs.existsSync(pythonPath) ? pythonPath : null;
+  } catch {
+    return null;
+  }
 }
 
-// Return the pids listening on `port` (Linux/macOS via lsof, then ss fallback).
-function pidsOnPort(port: string): number[] {
-  const pids = new Set<number>();
-  try {
-    const out = execSync(`lsof -ti tcp:${port} -sTCP:LISTEN`, { encoding: 'utf8' });
-    for (const line of out.split('\n')) {
-      const n = parseInt(line.trim(), 10);
-      if (Number.isFinite(n)) pids.add(n);
+// Finder/Dock launches do not inherit the shell's pyenv PATH. Prefer the
+// explicit override, then npcsh's configured interpreter, before PATH.
+function resolveBackendPython(): string {
+  const override = process.env.VIXYNT_PYTHON;
+  if (override) {
+    const pythonPath = override.replace(/^~(?=\/|$)/, os.homedir());
+    if (path.isAbsolute(pythonPath) && !fs.existsSync(pythonPath)) {
+      throw new Error(`VIXYNT_PYTHON does not exist: ${pythonPath}`);
     }
-  } catch {}
-  if (pids.size === 0) {
-    try {
-      const out = execSync(`ss -ltnp 2>/dev/null | grep ':${port} '`, { encoding: 'utf8' });
-      for (const m of out.matchAll(/pid=(\d+)/g)) {
-        const n = parseInt(m[1], 10);
-        if (Number.isFinite(n)) pids.add(n);
-      }
-    } catch {}
+    return pythonPath;
   }
-  return [...pids];
+  return configuredBackendPython() || 'python3';
 }
 
 async function probeBackend(timeoutMs = 1500): Promise<{ ok: boolean; detail: string }> {
   try {
-    const res = await fetch(`${BACKEND_URL}/api/image_models?currentPath=${encodeURIComponent(process.cwd())}`, {
+    // Health is lightweight and does not make model discovery a startup gate.
+    const res = await fetch(`${BACKEND_URL}/api/health`, {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return { ok: false, detail: `HTTP ${res.status}` };
-    const data: any = await res.json().catch(() => ({}));
-    const n = Array.isArray(data?.models) ? data.models.length : 0;
-    return { ok: true, detail: `reachable, ${n} model(s)` };
+    return { ok: true, detail: 'reachable' };
   } catch (e: any) {
     const cause = e?.cause?.code || e?.code || e?.name || 'unknown';
     return { ok: false, detail: `${cause} on ${BACKEND_URL}` };
   }
 }
 
+let backendStartPromise: Promise<BackendState> | null = null;
+
 async function startBackend(): Promise<BackendState> {
-  if (backendState.status === 'starting') {
-    logBackend('start already in progress, waiting');
-    return backendState;
-  }
+  // Model discovery, the status button, and app startup may all request a
+  // start. They must await the same process instead of spawning duplicates.
+  if (backendStartPromise) return backendStartPromise;
+  backendStartPromise = launchBackend().finally(() => { backendStartPromise = null; });
+  return backendStartPromise;
+}
+
+async function launchBackend(): Promise<BackendState> {
 
   backendState.status = 'starting';
   backendState.error = null;
@@ -120,24 +124,38 @@ async function startBackend(): Promise<BackendState> {
   }
   logBackend(`no backend yet (${existing.detail}), spawning`);
 
-  const python = resolveBackendPython();
-  if (!python) {
+  let python: string;
+  try {
+    python = resolveBackendPython();
+  } catch (e: any) {
     backendState.status = 'failed';
-    backendState.error = 'No python interpreter found that can run npcpy. Install npcpy or set a venv.';
+    backendState.error = e.message;
     logBackend(`FAILED: ${backendState.error}`);
     return backendState;
   }
   logBackend(`using python: ${python}`);
 
-  // Prefer `-m npcpy.serve` so the installed package (which may be editable)
-  // is resolved by the interpreter rather than by relative path.
-  const args = ['-m', 'npcpy.serve', '--port', BACKEND_PORT, '--dir', process.cwd()];
+  // Resolve npcpy through the selected interpreter, never through a script
+  // inside app.asar (Python cannot open files inside the ASAR archive).
+  const workspace = IS_DEV ? process.cwd() : os.homedir();
+  const args = [
+    '-m', 'npcpy.serve', '--host', '127.0.0.1', '--port', BACKEND_PORT,
+    '--dir', workspace, '--db-path', path.join(os.homedir(), '.npcsh', 'vixynt', 'vixynt.db'),
+  ];
 
   try {
     backendProc = spawn(python, args, {
-      cwd: process.cwd(),
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      cwd: workspace,
+      env: {
+        ...process.env,
+        HOME: os.homedir(),
+        NPCSH_BASE: path.join(os.homedir(), '.npcsh'),
+        PYTHONUNBUFFERED: '1',
+        PYTHONIOENCODING: 'utf-8',
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      windowsHide: true,
     });
   } catch (e: any) {
     backendState.status = 'failed';
@@ -158,10 +176,12 @@ async function startBackend(): Promise<BackendState> {
     logBackend(`FAILED: ${backendState.error}`);
   });
 
-  backendProc.on('exit', (code: number | null, signal: string | null) => {
+  const proc = backendProc;
+  proc.on('exit', (code: number | null, signal: string | null) => {
     logBackend(`exited code=${code} signal=${signal}`);
-    backendProc = null;
-    backendState.pid = null;
+    // A late exit from an older process must not clear a newer one's PID.
+    if (backendProc === proc) backendProc = null;
+    if (backendState.pid === proc.pid) backendState.pid = null;
     if (backendState.status !== 'stopped') {
       // Only treat as failure if we had not yet become ready; otherwise it is
       // a normal shutdown.
@@ -197,13 +217,21 @@ async function startBackend(): Promise<BackendState> {
 }
 
 function stopBackend() {
-  if (backendProc) {
-    logBackend(`stopping pid ${backendProc.pid}`);
-    try { backendProc.kill('SIGTERM'); } catch {}
-    backendProc = null;
-  }
+  const proc = backendProc;
+  backendProc = null;
   backendState.status = 'stopped';
   backendState.pid = null;
+  if (proc?.pid) {
+    logBackend(`stopping pid ${proc.pid}`);
+    try {
+      if (process.platform === 'win32') {
+        execSync(`taskkill /F /T /PID ${proc.pid}`, { stdio: 'ignore' });
+      } else {
+        // The backend is its own process-group leader; stop the whole group.
+        process.kill(-proc.pid, 'SIGTERM');
+      }
+    } catch {}
+  }
 }
 
 if (process.platform === 'linux') {
@@ -432,6 +460,13 @@ ipcMain.handle('open-in-native-explorer', async (_, filePath: string) => {
 
 ipcMain.handle('getAvailableImageModels', async (_, currentPath) => {
   if (!currentPath) return { models: [], error: 'Current path is required to fetch image models.', backend: backendState };
+  // The renderer loads models immediately after creating its window. Wait for
+  // Python/Flask to finish importing rather than reporting ECONNREFUSED while
+  // the backend is starting normally.
+  const started = await startBackend();
+  if (started.status !== 'ready') {
+    return { models: [], error: started.error || 'Backend failed to start.', backend: started };
+  }
   const url = `${BACKEND_URL}/api/image_models?currentPath=${encodeURIComponent(currentPath)}`;
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
@@ -464,7 +499,10 @@ ipcMain.handle('getAvailableImageModels', async (_, currentPath) => {
 // Backend lifecycle IPC
 ipcMain.handle('backend-status', async () => {
   const probe = await probeBackend();
-  if (!probe.ok && backendState.status === 'ready') {
+  if (probe.ok) {
+    backendState.status = 'ready';
+    backendState.error = null;
+  } else if (backendState.status === 'ready') {
     backendState.status = 'failed';
     backendState.error = probe.detail;
   }

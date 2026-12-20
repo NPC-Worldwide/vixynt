@@ -11,8 +11,13 @@ export default defineConfig({
     emptyOutDir: true,
   },
   resolve: {
+    // A locally linked npcts may have its own dev-only React install. Always
+    // render it with Vixynt's React instance to avoid invalid hook calls.
+    dedupe: ['react', 'react-dom'],
     alias: {
       '@': path.resolve(__dirname, './src/renderer'),
+      'react': path.resolve(__dirname, './node_modules/react'),
+      'react-dom': path.resolve(__dirname, './node_modules/react-dom'),
     },
   },
   server: {

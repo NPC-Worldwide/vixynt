@@ -31,7 +31,7 @@ export default function App() {
   return (
     <div ref={appRef} className="h-screen w-screen theme-bg-primary overflow-hidden flex flex-col">
       <TitleBar />
-      <div ref={contentRef} className="flex-1 flex overflow-hidden min-w-0">
+      <div ref={contentRef} className="flex-1 flex overflow-hidden min-w-0 min-h-0">
         <SettingsProvider>
           <PhotoViewer currentPath={currentPath} />
         </SettingsProvider>
