@@ -5,6 +5,8 @@ import os from 'os';
 import { spawn, execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { Readable } from 'node:stream';
+import { loadVixyntConfig, VIXYNT_HOME } from './vixyntrc.js';
+import { isCliInvocation, runCli } from './cli.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,21 +58,14 @@ function appendBackendLog(chunk: any) {
 }
 
 function configuredBackendPython(): string | null {
-  const rc = path.join(os.homedir(), '.npcshrc');
-  try {
-    const content = fs.readFileSync(rc, 'utf8');
-    const m = content.match(/^\s*(?:export\s+)?BACKEND_PYTHON_PATH=(.*?)\s*$/m);
-    if (!m) return null;
-    const value = m[1].trim().replace(/^(["'])(.*)\1$/, '$2');
-    const pythonPath = value.replace(/^~(?=\/|$)/, os.homedir());
-    return fs.existsSync(pythonPath) ? pythonPath : null;
-  } catch {
-    return null;
-  }
+  // Vixynt reads BACKEND_PYTHON_PATH from its own config file, ~/.vixyntrc,
+  // and nothing else. If that file is missing, loadVixyntConfig seeds it with
+  // a commented template so a fresh install self-documents.
+  return loadVixyntConfig().backendPythonPath;
 }
 
 // Finder/Dock launches do not inherit the shell's pyenv PATH. Prefer the
-// explicit override, then npcsh's configured interpreter, before PATH.
+// explicit VIXYNT_PYTHON override, then ~/.vixyntrc, before PATH.
 function resolveBackendPython(): string {
   const override = process.env.VIXYNT_PYTHON;
   if (override) {
@@ -135,12 +130,18 @@ async function launchBackend(): Promise<BackendState> {
   }
   logBackend(`using python: ${python}`);
 
+  // npcpy.serve only touches DB_PATH lazily (on the first request that reads
+  // or writes history) and never creates its parent directory. Ensure it
+  // exists so the first generation doesn't hit an uncreateable sqlite file.
+  const dbDir = VIXYNT_HOME;
+  try { fs.mkdirSync(dbDir, { recursive: true }); } catch {}
+
   // Resolve npcpy through the selected interpreter, never through a script
   // inside app.asar (Python cannot open files inside the ASAR archive).
   const workspace = IS_DEV ? process.cwd() : os.homedir();
   const args = [
     '-m', 'npcpy.serve', '--host', '127.0.0.1', '--port', BACKEND_PORT,
-    '--dir', workspace, '--db-path', path.join(os.homedir(), '.npcsh', 'vixynt', 'vixynt.db'),
+    '--dir', workspace, '--db-path', path.join(dbDir, 'vixynt.db'),
   ];
 
   try {
@@ -149,7 +150,6 @@ async function launchBackend(): Promise<BackendState> {
       env: {
         ...process.env,
         HOME: os.homedir(),
-        NPCSH_BASE: path.join(os.homedir(), '.npcsh'),
         PYTHONUNBUFFERED: '1',
         PYTHONIOENCODING: 'utf-8',
       },
@@ -295,6 +295,32 @@ function createWindow() {
   else { win.loadFile(path.join(__dirname, '../dist/index.html')); }
 }
 
+// CLI vs GUI happens before any window work. Our generation flags (-p, --ref,
+// ...) are not Chromium switches and are consumed by our own parser below; the
+// only Chromium switches we must ignore arrive prefixed in cliArgv's filter.
+const IS_CLI = isCliInvocation(process.argv);
+
+if (IS_CLI) {
+  // Give the headless run a predictable home for app data (no window).
+  app.commandLine.appendSwitch('no-sandbox');
+  const code = (async () => {
+    try {
+      return await runCli(
+        process.argv,
+        { url: BACKEND_URL, start: startBackend, stop: stopBackend },
+        (msg) => logBackend(msg),
+      );
+    } catch (e: any) {
+      console.error(`vixynt: ${e?.message || e}`);
+      return 1;
+    }
+  })();
+  app.whenReady().then(async () => {
+    const exitCode = await code;
+    stopBackend();
+    app.exit(exitCode);
+  });
+} else
 app.whenReady().then(async () => {
   protocol.registerFileProtocol('media', (request, callback) => {
     const url = request.url.replace('media://', '');
@@ -369,8 +395,8 @@ function shellOutHelper(pythonPath: string, scriptName: string, payload: any): P
 
 function getPythonPath(): string | null {
   const candidates = [
-    path.join(os.homedir(), '.npcsh', 'venv', 'bin', 'python3'),
-    path.join(os.homedir(), '.npcsh', 'venv', 'Scripts', 'python.exe'),
+    path.join(VIXYNT_HOME, 'venv', 'bin', 'python3'),
+    path.join(VIXYNT_HOME, 'venv', 'Scripts', 'python.exe'),
     path.join(os.homedir(), '.venv', 'bin', 'python3'),
     path.join(os.homedir(), '.venv', 'Scripts', 'python.exe'),
   ];
@@ -570,7 +596,7 @@ ipcMain.handle('generate_images', async (_, { prompt, n, model, provider, attach
   // Local diffusers path: shell out to Python helper
   const outputDir = currentPath && currentPath.startsWith('~')
     ? path.join(os.homedir(), currentPath.slice(1).replace(/^\//, ''))
-    : (currentPath || path.join(os.homedir(), '.npcsh', 'images'));
+    : (currentPath || path.join(VIXYNT_HOME, 'images'));
 
   const python = getPythonPath();
   if (!python) {
@@ -630,7 +656,7 @@ ipcMain.handle('generative-fill', async (_, params) => {
 });
 
 // Fine-tuning IPC
-const finetuneJobsDir = path.join(os.homedir(), '.npcsh', 'vixynt', 'finetune_jobs');
+const finetuneJobsDir = path.join(VIXYNT_HOME, 'finetune_jobs');
 
 ipcMain.handle('finetune-diffusers', async (_, params) => {
   try {

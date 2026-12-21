@@ -89,7 +89,7 @@ Vixynt bundles a lightweight Python backend via `vixynt_serve.py`. For AI featur
 
 ### 6. Troubleshooting
 
-- **Backend not starting** — check the log at `~/.npcsh/vixynt/logs/backend.log` (macOS/Linux) or the equivalent path on Windows.
+- **Backend not starting** — check the log at `~/.vixynt/logs/backend.log` (macOS/Linux) or the equivalent path on Windows.
 - **No models available** — add a cloud API key in **Settings** or install a local diffusers environment.
 - **Images not loading in gallery** — ensure the tracked folder path exists and contains supported formats (JPG, PNG, WebP, GIF).
 
