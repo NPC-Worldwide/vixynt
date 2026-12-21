@@ -2,7 +2,7 @@
   "name": "vixynt",
   "version": "0.1.5",
   "description": "Vixynt - An image and diffusion studio",
-  "author": "Chris Agostino <info@npcworldwi.de>",
+  "author": "Chris Agostino <caug@enpisi.com>",
   "license": "MIT",
   "type": "module",
   "main": "dist-electron/main.js",
